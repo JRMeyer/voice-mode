@@ -54,8 +54,7 @@ export function saveTurn(sid, turn) {
   catch { try { rmSync(tmp, { force: true }); } catch {} }
 }
 // Read, change and save the turn with no other hook in between: a lock directory next to the turn file. fn changes
-// the turn in place, or returns a new
-// one; updateTurn returns what fn returned (undefined when there is no turn and fn made none).
+// the turn in place, or returns { turn: <a new turn> } to replace it; updateTurn returns what fn returned.
 const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 export function updateTurn(sid, fn) {
   const lock = sessionFile("turn", sid) + ".lock";

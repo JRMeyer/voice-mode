@@ -305,6 +305,7 @@ export const register: Register = on => {
     const off = arg === 'off' ? true : arg === 'on' ? false : !(await isOff($))
     await $.store.set(OFF_KEY, off)
     if (off) mute($, sock, wait, '/mute')
+    else if (!turn.done) post($, sock, '/hum/on').catch(() => {})   // on mid-turn: the turn's sounds and check-ins too
     $.ui.status(off ? 'voice off' : undefined)
     return { text: off ? 'Voice off. Claude will reply in text only.' : 'Voice on. Claude talks to you as it works.' }
   })

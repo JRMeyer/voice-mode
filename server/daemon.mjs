@@ -385,14 +385,8 @@ function transcriptSaysOver(w) {
   if (now >= 0 && now < w.size) w.size = now;                    // rewritten: what is there now is not news
   if (now <= w.size) return false;
   // With the turn's id known, only its own end counts: the turn before may write its end late, after this one began.
-  // Without it, only a root turn's end counts: a sub-turn (turn_id other than root_turn_id) ends inside its parent.
-  const field = (line, key) => line.match(new RegExp(`"${key}":"([^"]*)"`))?.[1];
-  const ends = line => {
-    if (!TURN_OVER.test(line)) return false;
-    const id = field(line, "turn_id"), root = field(line, "root_turn_id");
-    if (id === undefined) return true;
-    return w.turn ? id === w.turn : !root || id === root;
-  };
+  // Without it, any end counts (a subagent writes to a transcript of its own).
+  const ends = line => TURN_OVER.test(line) && (!w.turn || line.match(/"turn_id":"([^"]*)"/)?.[1] === w.turn);
   try {
     const fd = openSync(w.transcript, "r");
     try {
@@ -472,8 +466,8 @@ function humOn(session, transcript = "", fresh = true, turn = "") {
   startSounds();
 }
 // Word from a session: it is still at work. One that had gone quiet is back.
-function heard(session, work = false) {
-  if (work) ended.delete(session);                               // a tool call: work again (voice turned back on mid-turn)
+// Only a new turn (/hum/on) undoes a turn's end: a tool call or a line said may come late, after the end.
+function heard(session) {
   if (gone.has(session)) { workers.set(session, gone.get(session)); gone.delete(session); humCheck ??= setInterval(checkWorkers, 2000); }
   const w = workers.get(session);
   if (!w) return;
@@ -542,7 +536,7 @@ createServer((req, res) => {
     const tags = { session: q.get("session") || "", label: q.get("label") || LABEL };
     // That session is still at work. A narrator check-in is not a sign of it: it may arrive after the work stopped.
     // A line said is no sign that the turn goes on: a turn's last words (the tone, the summary) come after its end.
-    if (path === "/activity" || (path === "/say" && q.get("kind") !== "progress")) heard(tags.session, path === "/activity");
+    if (path === "/activity" || (path === "/say" && q.get("kind") !== "progress")) heard(tags.session);
     try {
       if (path === "/say" && q.get("kind") === "progress" && ended.has(tags.session)) out.sentences = 0;   // its turn is over
       else if (path === "/say") out.sentences = say(body, { ...tags, bare: q.get("bare") === "1", kind: q.get("kind") === "progress" ? "progress" : "say" });

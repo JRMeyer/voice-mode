@@ -280,11 +280,14 @@ test('a turn\'s end is found however much is written at once', async () => {
   await until(() => /turn over in the transcript n\n/.test(logText()), 5000);
 });
 
-test('a turn-over line with no turn id still ends the turn', async () => {
+test('with the turn id known, only that turn\'s own end line counts', async () => {
   const t = join(dir, 'o.jsonl');
   writeFileSync(t, '');
   await post(sock, `/hum/on?session=o&turn=T9&transcript=${encodeURIComponent(t)}`);
-  appendFileSync(t, '{"type":"turn_aborted","reason":"interrupted"}\n');
+  appendFileSync(t, '{"type":"turn_aborted","reason":"interrupted"}\n');   // no id: not known to be this turn's
+  await sleep(2500);
+  assert.doesNotMatch(logText(), /turn over in the transcript o\n/);
+  appendFileSync(t, '{"type":"turn_aborted","root_turn_id":"T9","turn_id":"T9"}\n');
   await until(() => /turn over in the transcript o\n/.test(logText()), 5000);
 });
 
@@ -304,24 +307,23 @@ test('a resume that arrives after the turn ended starts nothing', async () => {
   assert.equal(count(/working sounds on/), ons);
 });
 
-test('with no turn id, a sub-turn ending does not end its parent', async () => {
+test('with no turn id, a turn end with another turn_id still ends the turn', async () => {
   const t = join(dir, 'r.jsonl');
   writeFileSync(t, '');
   await on('r', t);
-  appendFileSync(t, '{"type":"turn_aborted","root_turn_id":"P","turn_id":"P-child"}\n');
-  await sleep(2500);
-  assert.doesNotMatch(logText(), /turn over in the transcript r\n/);
-  appendFileSync(t, '{"type":"task_complete","root_turn_id":"P","turn_id":"P"}\n');
+  appendFileSync(t, '{"type":"task_complete","root_turn_id":"P","turn_id":"P-next"}\n');   // a turn after an interrupt
   await until(() => /turn over in the transcript r\n/.test(logText()), 5000);
 });
 
-test('check-ins are said again once the session shows work after its turn ended', async () => {
+test('a tool call that comes late does not undo a turn\'s end', async () => {
   await on('s');
   await post(sock, '/hum/off?session=s');
+  await post(sock, '/activity?session=s', 'think');
   assert.equal((await post(sock, '/say?kind=progress&session=s', 'Still working.')).sentences, 0);
-  await post(sock, '/activity?session=s', 'read');               // voice turned back on mid-turn
-  assert.ok((await post(sock, '/say?kind=progress&session=s', 'Still working.')).sentences > 0);
-  await idle();
+  const ons = count(/working sounds on/);
+  await post(sock, '/hum/on?session=s&resume=1');
+  await sleep(300);
+  assert.equal(count(/working sounds on/), ons);
 });
 
 test('a resume to a daemon that started during the wait finds the turn\'s end written meanwhile', async () => {
