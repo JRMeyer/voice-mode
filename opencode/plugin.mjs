@@ -128,19 +128,19 @@ const VoiceMode = async ({ client, directory }) => {
     turn.waiting = true;
     await quiet(post("/wait/start", text, tagsOf(sid)));
   }
-  async function waitStop(turn) {
+  async function waitStop(sid, turn) {
     if (!turn?.waiting) return;
     turn.waiting = false;
-    await quiet(post("/wait/stop"));
-    if (!turn.done) await quiet(post("/hum/on"));
+    await quiet(post("/wait/stop", "", tagsOf(sid)));
+    if (!turn.done) await quiet(post("/hum/on", "", tagsOf(sid)));
   }
 
   async function endTurn(sid, turn, aborted = false) {
     if (turn.done) return;
     turn.done = true;
     turn.waiting = false;
-    await quiet(post("/wait/stop"));
-    await quiet(post("/hum/off"));
+    await quiet(post("/hum/off", "", tagsOf(sid)));              // first: the end of the wait then has no sounds to resume
+    await quiet(post("/wait/stop", "", tagsOf(sid)));
     if (aborted || isOff()) return;
     let answer = "";
     try {
@@ -216,7 +216,7 @@ const VoiceMode = async ({ client, directory }) => {
       const turn = { prompt, t0: Date.now(), lastSpoke: 0, steps: [], calls: {}, busyUntil: 0, done: false, model: input.model };
       turns.set(sid, turn);
       lastAck = pickAck(lastAck);
-      await quiet(post("/hum/on"));
+      await quiet(post("/hum/on", "", tagsOf(sid)));
       await quiet(say(`[beep] ${ACKS[lastAck]}`, tagsOf(sid)));
     },
 
@@ -225,14 +225,14 @@ const VoiceMode = async ({ client, directory }) => {
       if (!main(input.sessionID) || !turn || turn.done || isOff()) return;
       turn.calls[input.callID] = Date.now();
       if (input.tool === "question") return waitStart(input.sessionID, turn, questionLine(output?.args));
-      await quiet(post("/activity", activityOf(input.tool, output?.args)));
+      await quiet(post("/activity", activityOf(input.tool, output?.args), tagsOf(input.sessionID)));
     },
 
     "tool.execute.after": async (input, output) => {
       const sid = input.sessionID, turn = turns.get(sid);
       if (!main(sid) || !turn || turn.done) return;
-      if (input.tool === "question") await waitStop(turn);
-      await quiet(post("/activity", "think"));
+      if (input.tool === "question") await waitStop(sid, turn);
+      await quiet(post("/activity", "think", tagsOf(sid)));
       const started = turn.calls[input.callID] ?? Date.now();
       delete turn.calls[input.callID];
       const step = describeCall(input.tool, input.args) + (failed(output) ? " (failed)" : "");
@@ -249,12 +249,16 @@ const VoiceMode = async ({ client, directory }) => {
     event: async ({ event }) => {
       const p = event?.properties ?? {};
       if (event.type === "session.created" && p.info?.parentID) { children.add(p.info.id); return; }
-      if (event.type === "session.deleted") { const id = p.info?.id; children.delete(id); ours.delete(id); turns.delete(id); said.delete(id); return; }
+      if (event.type === "session.deleted") {
+        const id = p.info?.id, turn = turns.get(id);
+        if (turn && !turn.done) { turn.done = true; await quiet(post("/hum/off", "", tagsOf(id))); await quiet(post("/wait/stop", "", tagsOf(id))); }
+        children.delete(id); ours.delete(id); turns.delete(id); said.delete(id); return;
+      }
       const sid = p.sessionID;
       if (!main(sid)) return;
       const turn = turns.get(sid);
       if (event.type === "permission.updated" && turn && !turn.done && !isOff()) return waitStart(sid, turn, approvalLine(p.type));
-      if (event.type === "permission.replied") return waitStop(turn);
+      if (event.type === "permission.replied") return waitStop(sid, turn);
       if (event.type === "session.error" && turn) return endTurn(sid, turn, p.error?.name === "MessageAbortedError");
       if (event.type === "session.idle" && turn) return endTurn(sid, turn);
     },

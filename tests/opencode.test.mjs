@@ -50,10 +50,10 @@ async function fixture(run, { narratorFails = false, oldDaemon = false } = {}) {
 test('a message gets an acknowledgment, working sounds, and a spoken summary when the session goes idle', () => fixture(async ({ calls, send, event, prompts, deleted }) => {
   await send('s1', 'Fix the issue');
   assert(calls.some(([p]) => p === '/stop?session=s1&label=my-app'));
-  assert(calls.some(([p]) => p === '/hum/on'));
+  assert(calls.some(([p]) => p.startsWith('/hum/on')));
   assert(calls.some(([p, t]) => p.startsWith('/say?session=s1') && t.startsWith('[beep] ')));
   await event('session.idle', { sessionID: 's1' });
-  assert(calls.some(([p]) => p === '/hum/off'));
+  assert(calls.some(([p]) => p.startsWith('/hum/off')));
   assert(calls.some(([p, t]) => p.startsWith('/say?bare=1&session=s1&label=my-app') && t === 'Spoken summary. All good.'));
   const req = prompts[0];
   assert.deepEqual(req.body.model, { providerID: 'anthropic', modelID: 'claude-haiku-5-5' });
@@ -85,7 +85,7 @@ test('permission prompts and questions chime; answering goes back to work', () =
   await event('permission.updated', { id: 'p1', type: 'bash', sessionID: 's4', title: 'rm', metadata: {} });
   assert(calls.some(([p, t]) => p.startsWith('/wait/start?session=s4') && t.includes('to run a command')));
   await event('permission.replied', { sessionID: 's4', permissionID: 'p1', response: 'once' });
-  assert(calls.some(([p]) => p === '/wait/stop'));
+  assert(calls.some(([p]) => p.startsWith('/wait/stop')));
   calls.length = 0;
   await hooks['tool.execute.before']({ tool: 'question', sessionID: 's4', callID: 'c1' }, { args: { questions: [{ question: 'Which branch?', options: [{ label: 'main' }, { label: 'dev' }] }] } });
   assert(calls.some(([p, t]) => p.startsWith('/wait/start') && t.includes('Which branch? The choices are: main, or dev.')));
@@ -95,8 +95,8 @@ test('tool calls set the working sound', () => fixture(async ({ calls, hooks, se
   await send('s5', 'Look around');
   await hooks['tool.execute.before']({ tool: 'read', sessionID: 's5', callID: 'c1' }, { args: { filePath: '/a' } });
   await hooks['tool.execute.after']({ tool: 'read', sessionID: 's5', callID: 'c1', args: { filePath: '/a' } }, { title: '', output: '', metadata: {} });
-  assert(calls.some(([p, t]) => p === '/activity' && t === 'read'));
-  assert(calls.some(([p, t]) => p === '/activity' && t === 'think'));
+  assert(calls.some(([p, t]) => p.startsWith('/activity') && t === 'read'));
+  assert(calls.some(([p, t]) => p.startsWith('/activity') && t === 'think'));
 }));
 
 test('subagent and narrator sessions stay silent', () => fixture(async ({ calls, send, event }) => {
