@@ -330,3 +330,26 @@ test('a resume to a daemon that started during the wait finds the turn\'s end wr
   await post(sock, `/hum/on?session=u&resume=1&turn=U1&transcript=${encodeURIComponent(t)}`);
   await until(() => /turn over in the transcript u\n/.test(logText()), 5000);
 });
+
+test('a turn\'s last words do not undo its end', async () => {
+  await on('v');
+  await post(sock, '/hum/off?session=v');
+  await post(sock, '/say?bare=1&session=v', '[success]');         // the result tone, after the end
+  const ons = count(/working sounds on/);
+  await post(sock, '/hum/on?session=v&resume=1');                  // a late resume
+  await sleep(300);
+  assert.equal(count(/working sounds on/), ons);
+  assert.equal((await post(sock, '/say?kind=progress&session=v', 'Still working.')).sentences, 0);
+  await idle();
+});
+
+test('a resume keeps the turn id its turn began with', async () => {
+  const t = join(dir, 'w.jsonl');
+  writeFileSync(t, '');
+  await post(sock, `/hum/on?session=w&turn=W&transcript=${encodeURIComponent(t)}`);
+  await post(sock, `/hum/on?session=w&resume=1&turn=W-sub&transcript=${encodeURIComponent(t)}`);
+  appendFileSync(t, '{"type":"task_complete","root_turn_id":"W","turn_id":"W-sub"}\n');
+  await sleep(2500);
+  assert.doesNotMatch(logText(), /turn over in the transcript w\n/);
+  await post(sock, '/hum/off?session=w');
+});

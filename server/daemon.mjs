@@ -396,18 +396,19 @@ function transcriptSaysOver(w) {
   try {
     const fd = openSync(w.transcript, "r");
     try {
-      // Everything new, a chunk at a time; a line longer than a chunk is read whole when the next chunk is added.
-      let carry = Buffer.alloc(0);
+      // Everything new, a chunk at a time. A line longer than a chunk is kept in pieces until its end arrives.
+      let pieces = [];
       for (let at = w.size; at < now;) {
         const buf = Buffer.alloc(Math.min(1 << 20, now - at));
         const n = readSync(fd, buf, 0, buf.length, at);
         if (n <= 0) break;
         at += n;
-        const all = Buffer.concat([carry, buf.subarray(0, n)]), end = all.lastIndexOf(10);
-        if (end < 0) { carry = all; continue; }
-        w.size = at - (all.length - end - 1);
-        if (all.toString("utf8", 0, end).split("\n").some(ends)) return true;
-        carry = all.subarray(end + 1);
+        const chunk = buf.subarray(0, n), end = chunk.lastIndexOf(10);
+        if (end < 0) { pieces.push(chunk); continue; }
+        const text = Buffer.concat([...pieces, chunk.subarray(0, end)]).toString("utf8");
+        w.size = at - (n - end - 1);
+        if (text.split("\n").some(ends)) return true;
+        pieces = [chunk.subarray(end + 1)];
       }
       return false;
     } finally { closeSync(fd); }
@@ -459,18 +460,20 @@ function humOn(session, transcript = "", fresh = true, turn = "") {
   if (restarted) fresh = true;
   const w = workers.get(session) ?? gone.get(session) ?? {};
   if (transcript && (fresh || transcript !== w.transcript)) Object.assign(w, { transcript, size: Math.max(0, fileSize(transcript)) });
+  else if (fresh && !restarted && !transcript) Object.assign(w, { transcript: "", size: 0 });
   // Started during the wait: the turn may have ended meanwhile. With its id, its own end line is safe to look for.
   if (restarted && transcript && turn) w.size = Math.max(0, fileSize(transcript) - 65536);
   Object.assign(w, { heard: Date.now(), quiet: false });
-  if (turn || (fresh && !restarted)) w.turn = turn;              // a resume keeps the turn's id unless it gives one
+  if (fresh) w.turn = turn;                                      // a resume keeps the id its turn began with
+  // (A resume to a daemon with no record of the turn counts as fresh, and takes the id it gives.)
   workers.set(session, w);
   ended.delete(session); gone.delete(session);
   humCheck ??= setInterval(checkWorkers, 2000);                  // also while a wait pauses the sounds
   startSounds();
 }
 // Word from a session: it is still at work. One that had gone quiet is back.
-function heard(session) {
-  ended.delete(session);                                         // work again: its check-ins are wanted (voice turned back on mid-turn)
+function heard(session, work = false) {
+  if (work) ended.delete(session);                               // a tool call: work again (voice turned back on mid-turn)
   if (gone.has(session)) { workers.set(session, gone.get(session)); gone.delete(session); humCheck ??= setInterval(checkWorkers, 2000); }
   const w = workers.get(session);
   if (!w) return;
@@ -538,7 +541,8 @@ createServer((req, res) => {
     const url = new URL(req.url || "/", "http://voice-mode"), path = url.pathname, q = url.searchParams;
     const tags = { session: q.get("session") || "", label: q.get("label") || LABEL };
     // That session is still at work. A narrator check-in is not a sign of it: it may arrive after the work stopped.
-    if (path === "/activity" || (path === "/say" && q.get("kind") !== "progress")) heard(tags.session);
+    // A line said is no sign that the turn goes on: a turn's last words (the tone, the summary) come after its end.
+    if (path === "/activity" || (path === "/say" && q.get("kind") !== "progress")) heard(tags.session, path === "/activity");
     try {
       if (path === "/say" && q.get("kind") === "progress" && ended.has(tags.session)) out.sentences = 0;   // its turn is over
       else if (path === "/say") out.sentences = say(body, { ...tags, bare: q.get("bare") === "1", kind: q.get("kind") === "progress" ? "progress" : "say" });
