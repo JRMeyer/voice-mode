@@ -385,7 +385,14 @@ function transcriptSaysOver(w) {
   if (now >= 0 && now < w.size) w.size = now;                    // rewritten: what is there now is not news
   if (now <= w.size) return false;
   // With the turn's id known, only its own end counts: the turn before may write its end late, after this one began.
-  const ends = line => TURN_OVER.test(line) && (!w.turn || line.includes(`"turn_id":"${w.turn}"`) || !/"turn_id":"/.test(line));
+  // Without it, only a root turn's end counts: a sub-turn (turn_id other than root_turn_id) ends inside its parent.
+  const field = (line, key) => line.match(new RegExp(`"${key}":"([^"]*)"`))?.[1];
+  const ends = line => {
+    if (!TURN_OVER.test(line)) return false;
+    const id = field(line, "turn_id"), root = field(line, "root_turn_id");
+    if (id === undefined) return true;
+    return w.turn ? id === w.turn : !root || id === root;
+  };
   try {
     const fd = openSync(w.transcript, "r");
     try {
@@ -452,6 +459,8 @@ function humOn(session, transcript = "", fresh = true, turn = "") {
   if (restarted) fresh = true;
   const w = workers.get(session) ?? gone.get(session) ?? {};
   if (transcript && (fresh || transcript !== w.transcript)) Object.assign(w, { transcript, size: Math.max(0, fileSize(transcript)) });
+  // Started during the wait: the turn may have ended meanwhile. With its id, its own end line is safe to look for.
+  if (restarted && transcript && turn) w.size = Math.max(0, fileSize(transcript) - 65536);
   Object.assign(w, { heard: Date.now(), quiet: false });
   if (turn || (fresh && !restarted)) w.turn = turn;              // a resume keeps the turn's id unless it gives one
   workers.set(session, w);
@@ -461,6 +470,7 @@ function humOn(session, transcript = "", fresh = true, turn = "") {
 }
 // Word from a session: it is still at work. One that had gone quiet is back.
 function heard(session) {
+  ended.delete(session);                                         // work again: its check-ins are wanted (voice turned back on mid-turn)
   if (gone.has(session)) { workers.set(session, gone.get(session)); gone.delete(session); humCheck ??= setInterval(checkWorkers, 2000); }
   const w = workers.get(session);
   if (!w) return;

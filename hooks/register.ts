@@ -266,8 +266,8 @@ export const register: Register = on => {
     if (turn.done) return res
     turn.done = true
     wait.on = false
-    post($, sock, '/wait/stop').catch(() => {})
-    post($, sock, '/hum/off').catch(() => {})
+    // Sounds off first, then the wait: ending a wait resumes the sounds of whoever is still at work.
+    post($, sock, '/hum/off').catch(() => {}).then(() => post($, sock, '/wait/stop')).catch(() => {})
     if (await isOff($)) return res
     const answered = e.reason === 'answer' && e.answer.trim()
     // The result tone first: the outcome in half a second, then the words.

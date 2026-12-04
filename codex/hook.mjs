@@ -70,7 +70,9 @@ async function main() {
 
   const turn = loadTurn(sid);
   // The sounds end with the turn even if its file is missing or could not be read.
-  if (event === "Stop" && (!turn || turn.done)) { setWaiting(sid, false); await quiet(post("/wait/stop")); return quiet(post("/hum/off")); }
+  if (event === "Stop" && (!turn || turn.done)) { setWaiting(sid, false); await quiet(post("/hum/off")); return quiet(post("/wait/stop")); }
+  // An answered approval ends its wait even if the turn file cannot be read.
+  if (event === "PostToolUse" && !turn && takeWaiting(sid)) { await quiet(post("/wait/stop")); return; }
   if (!turn || turn.done) return;
 
   if (event === "PermissionRequest") {
@@ -112,8 +114,8 @@ async function main() {
     markDone(sid, turn.id);
     updateTurn(sid, t => { if (t?.id === turn.id) t.done = true; });   // in the turn file too: it lasts
     setWaiting(sid, false);
+    await quiet(post("/hum/off"));                                // first: the end of the wait then has no sounds to resume
     await quiet(post("/wait/stop"));
-    await quiet(post("/hum/off"));
     const answer = String(e.last_assistant_message ?? "").trim();
     if (!answer) return logLine("end SKIPPED missing last_assistant_message");
     // The result tone first: the outcome in half a second, then the words.

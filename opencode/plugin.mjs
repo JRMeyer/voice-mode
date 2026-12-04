@@ -139,8 +139,8 @@ const VoiceMode = async ({ client, directory }) => {
     if (turn.done) return;
     turn.done = true;
     turn.waiting = false;
+    await quiet(post("/hum/off", "", tagsOf(sid)));              // first: the end of the wait then has no sounds to resume
     await quiet(post("/wait/stop", "", tagsOf(sid)));
-    await quiet(post("/hum/off", "", tagsOf(sid)));
     if (aborted || isOff()) return;
     let answer = "";
     try {
@@ -251,7 +251,7 @@ const VoiceMode = async ({ client, directory }) => {
       if (event.type === "session.created" && p.info?.parentID) { children.add(p.info.id); return; }
       if (event.type === "session.deleted") {
         const id = p.info?.id, turn = turns.get(id);
-        if (turn && !turn.done) { turn.done = true; await quiet(post("/wait/stop", "", tagsOf(id))); await quiet(post("/hum/off", "", tagsOf(id))); }
+        if (turn && !turn.done) { turn.done = true; await quiet(post("/hum/off", "", tagsOf(id))); await quiet(post("/wait/stop", "", tagsOf(id))); }
         children.delete(id); ours.delete(id); turns.delete(id); said.delete(id); return;
       }
       const sid = p.sessionID;

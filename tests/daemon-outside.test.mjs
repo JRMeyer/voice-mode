@@ -303,3 +303,30 @@ test('a resume that arrives after the turn ended starts nothing', async () => {
   await sleep(300);
   assert.equal(count(/working sounds on/), ons);
 });
+
+test('with no turn id, a sub-turn ending does not end its parent', async () => {
+  const t = join(dir, 'r.jsonl');
+  writeFileSync(t, '');
+  await on('r', t);
+  appendFileSync(t, '{"type":"turn_aborted","root_turn_id":"P","turn_id":"P-child"}\n');
+  await sleep(2500);
+  assert.doesNotMatch(logText(), /turn over in the transcript r\n/);
+  appendFileSync(t, '{"type":"task_complete","root_turn_id":"P","turn_id":"P"}\n');
+  await until(() => /turn over in the transcript r\n/.test(logText()), 5000);
+});
+
+test('check-ins are said again once the session shows work after its turn ended', async () => {
+  await on('s');
+  await post(sock, '/hum/off?session=s');
+  assert.equal((await post(sock, '/say?kind=progress&session=s', 'Still working.')).sentences, 0);
+  await post(sock, '/activity?session=s', 'read');               // voice turned back on mid-turn
+  assert.ok((await post(sock, '/say?kind=progress&session=s', 'Still working.')).sentences > 0);
+  await idle();
+});
+
+test('a resume to a daemon that started during the wait finds the turn\'s end written meanwhile', async () => {
+  const t = join(dir, 'u.jsonl');
+  writeFileSync(t, '{"type":"task_complete","root_turn_id":"U1","turn_id":"U1"}\n');   // this turn ended during the wait
+  await post(sock, `/hum/on?session=u&resume=1&turn=U1&transcript=${encodeURIComponent(t)}`);
+  await until(() => /turn over in the transcript u\n/.test(logText()), 5000);
+});
