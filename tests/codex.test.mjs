@@ -110,3 +110,56 @@ test('a long step ends with a thunk, sent before the hook exits',async()=>fixtur
   await hook({hook_event_name:'PostToolUse',tool_name:'Bash',tool_use_id:'c1',tool_input:{command:'make'},tool_response:{exit_code:0}});
   assert(calls.some(([path,text])=>path.startsWith('/say?bare=1')&&text==='[thunk]'));
 }));
+
+// Issue #12: two hooks writing the turn file at once left it unreadable, and Stop then never stopped the sounds.
+test('Stop stops the working sounds even when the turn file cannot be read',async()=>fixture(async({home,calls,hook})=>{
+  await hook({hook_event_name:'UserPromptSubmit',prompt:'Fix it',transcript_path:'/x/rollout.jsonl'});
+  assert(calls.some(([path])=>path.startsWith('/hum/on?transcript=%2Fx%2Frollout.jsonl')&&path.includes('session=test')));
+  const file=join(home,'codex-turn-test.json');
+  writeFileSync(file,readFileSync(file,'utf8')+'"}');             // what two writes at once left behind
+  calls.length=0;
+  await hook({hook_event_name:'Stop',last_assistant_message:'Done.'});
+  assert(calls.some(([path])=>path.startsWith('/hum/off')&&path.includes('session=test')));
+}));
+
+test('hooks running at the same time leave a readable turn file',async()=>fixture(async({home,hook})=>{
+  await hook({hook_event_name:'UserPromptSubmit',prompt:'Fix it'});
+  await Promise.all(Array.from({length:12},(_,i)=>hook({hook_event_name:i%2?'PostToolUse':'PreToolUse',tool_name:'Bash',tool_use_id:`t${i>>1}`,tool_input:{command:'x'.repeat(50*i)}})));
+  JSON.parse(readFileSync(join(home,'codex-turn-test.json'),'utf8'));
+}));
+
+test('a wait is ended even if another hook saved the turn over it',async()=>fixture(async({home,calls,hook})=>{
+  await hook({hook_event_name:'UserPromptSubmit',prompt:'Fix it'});
+  const file=join(home,'codex-turn-test.json'), before=readFileSync(file,'utf8');
+  await hook({hook_event_name:'PermissionRequest',tool_name:'Bash',tool_input:{command:'ls'}});
+  writeFileSync(file,before);                                      // a hook that read the turn before the wait saves it
+  calls.length=0;
+  await hook({hook_event_name:'PostToolUse',tool_name:'Bash',tool_use_id:'t',tool_input:{command:'ls'}});
+  assert(calls.some(([path])=>path.startsWith('/wait/stop')));
+}));
+
+test('a turn marked done stays done when an older copy is saved over it',async()=>fixture(async({home,calls,hook})=>{
+  await hook({hook_event_name:'UserPromptSubmit',prompt:'Fix it'});
+  const file=join(home,'codex-turn-test.json'), before=readFileSync(file,'utf8');
+  await hook({hook_event_name:'Stop',last_assistant_message:'Done.'});
+  writeFileSync(file,before);                                      // the narrator saves the turn it read earlier
+  calls.length=0;
+  await hook({hook_event_name:'PostToolUse',tool_name:'Bash',tool_use_id:'t',tool_input:{command:'ls'}});
+  assert.equal(calls.length,0);
+}));
+
+test('hooks running at the same time keep every step',async()=>fixture(async({home,hook})=>{
+  await hook({hook_event_name:'UserPromptSubmit',prompt:'Fix it'});
+  await Promise.all(Array.from({length:8},(_,i)=>hook({hook_event_name:'PostToolUse',tool_name:'Bash',tool_use_id:`s${i}`,tool_input:{command:`echo step${i}`}})));
+  const turn=JSON.parse(readFileSync(join(home,'codex-turn-test.json'),'utf8'));
+  assert.equal(turn.steps.length,8,JSON.stringify(turn.steps));
+}));
+
+test('a new prompt is not done because the last turn with the same id was',async()=>fixture(async({calls,hook})=>{
+  await hook({hook_event_name:'UserPromptSubmit',prompt:'Fix it',turn_id:'3'});
+  await hook({hook_event_name:'Stop',turn_id:'3',last_assistant_message:'Done.'});
+  await hook({hook_event_name:'UserPromptSubmit',prompt:'And this',turn_id:'3'});
+  calls.length=0;
+  await hook({hook_event_name:'PreToolUse',turn_id:'3',tool_name:'Bash',tool_use_id:'a',tool_input:{command:'cat x'}});
+  assert(calls.some(([path])=>path.startsWith('/activity')));
+}));

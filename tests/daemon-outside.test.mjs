@@ -1,7 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, symlinkSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, symlinkSync, readFileSync, existsSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { post } from '../server/client.mjs';
@@ -44,7 +44,7 @@ before(async () => {
   mkdirSync(out);
   daemon = spawn(process.execPath, [join(ROOT, 'server/daemon.mjs'), sock], {
     stdio: 'ignore',
-    env: { ...process.env, VOICE_MODE_PLAYER: join(ROOT, 'tests/fake-player.mjs'), VOICE_MODE_HOME: join(dir, 'home'), VOICE_MODE_TEST_OUT: out, VOICE_MODE_LABEL: 'test' },
+    env: { ...process.env, VOICE_MODE_PLAYER: join(ROOT, 'tests/fake-player.mjs'), VOICE_MODE_HOME: join(dir, 'home'), VOICE_MODE_TEST_OUT: out, VOICE_MODE_LABEL: 'test', VOICE_MODE_HUM_QUIET_MS: '6000' },
   });
   await until(() => existsSync(sock) && /ready on/.test(logText()), 30000);
 });
@@ -134,4 +134,163 @@ test('a working sound is skipped while a clip plays', async () => {
   await sleep(500);
   assert.equal(count(/player started/), players);
   assert.equal((await post(sock, '/health')).queued, 0);
+});
+
+// Codex fires no Stop hook when a turn ends in an error (a usage limit): the sounds must still stop.
+const on = (session, transcript) => post(sock, `/hum/on?session=${session}` + (transcript ? `&transcript=${encodeURIComponent(transcript)}` : ''));
+
+test('working sounds stop once the transcript says the turn is over, with no /hum/off', async () => {
+  const transcript = join(dir, 'rollout.jsonl');
+  writeFileSync(transcript, '{"type":"event_msg","payload":{"type":"task_complete"}}\n');   // an earlier turn: ignored
+  const offs = count(/working sounds off/);
+  await on('a', transcript);
+  await sleep(2500);
+  assert.equal(count(/working sounds off/), offs, 'an earlier turn ending does not count');
+  // Half a line, as Codex is still writing it: read in full once the rest arrives.
+  appendFileSync(transcript, '{"type":"event_msg","payload":{"type":"task_comp');
+  await sleep(2500);
+  appendFileSync(transcript, 'lete","error":{"codex_error_info":"usage_limit_exceeded"}}}\n');
+  await until(() => count(/working sounds off/) === offs + 1, 5000);
+  assert.match(logText(), /turn over in the transcript a/);
+});
+
+test('one session ending in its transcript leaves another at work', async () => {
+  const ta = join(dir, 'a.jsonl'), tb = join(dir, 'b.jsonl');
+  writeFileSync(ta, ''); writeFileSync(tb, '');
+  const offs = count(/working sounds off/);
+  await on('a', ta);
+  await on('b', tb);                                             // the newer session: a is still watched
+  appendFileSync(ta, '{"type":"turn_aborted"}\n');
+  await until(() => /turn over in the transcript a\n/.test(logText()), 5000);
+  assert.equal(count(/working sounds off/), offs, 'b is still at work');
+  appendFileSync(tb, '{"type":"task_complete"}\n');
+  await until(() => count(/working sounds off/) === offs + 1, 5000);
+});
+
+test('a session that goes quiet stops the sounds, and they come back when it is heard from', async () => {
+  const offs = count(/working sounds off/), ons = count(/working sounds on/);
+  await on('c');
+  await sleep(3000);
+  await post(sock, '/activity?session=c', 'read');               // still at work: the clock starts over
+  await sleep(4000);
+  assert.equal(count(/working sounds off/), offs);
+  await until(() => count(/working sounds off/) === offs + 1, 6000);   // one long step: nothing for 6 s
+  await post(sock, '/activity?session=c', 'think');              // the step ended
+  await until(() => count(/working sounds on/) === ons + 2, 3000);
+  await post(sock, '/hum/off?session=c');
+  assert.equal(count(/working sounds off/), offs + 2);
+});
+
+test('a new turn in the same transcript is not ended by the last turn ending there', async () => {
+  const t = join(dir, 'd.jsonl');
+  writeFileSync(t, '');
+  await on('d', t);
+  await post(sock, '/wait/start?session=d', 'Approve the command.');   // a wait pauses the sounds
+  appendFileSync(t, '{"type":"turn_aborted"}\n');                 // Esc: no Stop hook
+  await until(() => /turn over in the transcript d\n/.test(logText()), 5000);
+  assert.match(logText().split('turn over in the transcript d')[1], /wait stop/, 'its chime stops too');
+  const before = count(/turn over in the transcript d\n/), offs = count(/working sounds off/);
+  await on('d', t);                                               // the next prompt
+  await sleep(4500);
+  assert.equal(count(/turn over in the transcript d\n/), before, 'the old end is not read again');
+  assert.equal(count(/working sounds off/), offs);
+  await post(sock, '/hum/off?session=d');
+});
+
+test('a check-in for a turn the transcript ended is not said', async () => {
+  const t = join(dir, 'e.jsonl');
+  writeFileSync(t, '');
+  await on('e', t);
+  appendFileSync(t, '{"type":"task_complete"}\n');
+  await until(() => /turn over in the transcript e\n/.test(logText()), 5000);
+  assert.equal((await post(sock, '/say?kind=progress&session=e', 'Still working.')).sentences, 0);
+});
+
+test('when one session stops waiting, another still at work is heard again', async () => {
+  await on('f');
+  await on('g');
+  await post(sock, '/wait/start?session=f', 'Approve the command.');
+  const ons = count(/working sounds on/);
+  await post(sock, '/wait/stop?session=f');
+  await post(sock, '/hum/off?session=f');
+  await until(() => count(/working sounds on/) > ons, 3000);
+  await post(sock, '/hum/off?session=g');
+  await idle();
+});
+
+test('a transcript that got shorter: what is there now is not news, what comes after is', async () => {
+  const t = join(dir, 'h.jsonl');
+  writeFileSync(t, 'x'.repeat(500) + '\n');
+  await on('h', t);
+  writeFileSync(t, '{"type":"task_complete"}\n');                 // rewritten, shorter, with an old turn's end
+  await sleep(2500);
+  assert.doesNotMatch(logText(), /turn over in the transcript h\n/);
+  appendFileSync(t, '{"type":"turn_aborted"}\n');
+  await until(() => /turn over in the transcript h\n/.test(logText()), 5000);
+});
+
+test('after a wait the transcript is read on from where it was', async () => {
+  const t = join(dir, 'j.jsonl');
+  writeFileSync(t, '');
+  await on('j', t);
+  await post(sock, '/wait/start?session=j', 'Approve the command.');
+  appendFileSync(t, '{"type":"turn_aborted"}\n');                 // Esc right after approving
+  await post(sock, '/wait/stop?session=j');
+  await post(sock, `/hum/on?session=j&resume=1&transcript=${encodeURIComponent(t)}`);
+  await until(() => /turn over in the transcript j\n/.test(logText()), 5000);
+});
+
+test('one session answering leaves another session\'s wait going', async () => {
+  const stops = count(/wait stop/);
+  await post(sock, '/wait/start?session=k', 'Approve the command.');
+  await post(sock, '/wait/start?session=l', 'Answer the question.');
+  await post(sock, '/wait/stop?session=l');
+  assert.equal(count(/wait stop/), stops + 1);
+  await post(sock, '/wait/stop?session=k');
+  assert.equal(count(/wait stop/), stops + 2, 'k was still waiting');
+  await idle();
+});
+
+test('muting during a wait does not turn the sounds on first', async () => {
+  await on('i');
+  await post(sock, '/wait/start?session=i', 'Approve the command.');
+  const ons = count(/working sounds on/);
+  await post(sock, '/mute');
+  await sleep(200);
+  assert.equal(count(/working sounds on/), ons);
+  await idle();
+});
+
+test('with its turn id, a new turn is not ended by the last turn\'s late end line', async () => {
+  const t = join(dir, 'm.jsonl');
+  writeFileSync(t, '');
+  await post(sock, `/hum/on?session=m&turn=T2&transcript=${encodeURIComponent(t)}`);
+  appendFileSync(t, '{"type":"task_complete","root_turn_id":"T1","turn_id":"T1"}\n');   // turn 1, written late
+  await sleep(2500);
+  assert.doesNotMatch(logText(), /turn over in the transcript m\n/);
+  appendFileSync(t, '{"type":"task_complete","root_turn_id":"T2","turn_id":"T2"}\n');
+  await until(() => /turn over in the transcript m\n/.test(logText()), 5000);
+});
+
+test('a turn\'s end is found however much is written at once', async () => {
+  const t = join(dir, 'n.jsonl');
+  writeFileSync(t, '');
+  await on('n', t);
+  appendFileSync(t, '{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"' + 'x'.repeat(200000) + '"}}\n' + 'y'.repeat(100000) + '\n');
+  await until(() => /turn over in the transcript n\n/.test(logText()), 5000);
+});
+
+test('a turn-over line with no turn id still ends the turn', async () => {
+  const t = join(dir, 'o.jsonl');
+  writeFileSync(t, '');
+  await post(sock, `/hum/on?session=o&turn=T9&transcript=${encodeURIComponent(t)}`);
+  appendFileSync(t, '{"type":"turn_aborted","reason":"interrupted"}\n');
+  await until(() => /turn over in the transcript o\n/.test(logText()), 5000);
+});
+
+test('a wait that ends after this daemon started brings the sounds back', async () => {
+  const ons = count(/working sounds on/);
+  await post(sock, '/hum/on?session=p&resume=1');                  // no worker for p: this daemon is new
+  await until(() => count(/working sounds on/) > ons, 3000);
+  await post(sock, '/hum/off?session=p');
 });

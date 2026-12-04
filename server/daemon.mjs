@@ -6,7 +6,11 @@
 //   POST /stop clears the speech queue and cuts playback; /stop?session=<id> only that session's speech.
 //   POST /mute: voice off at once, for every session this daemon serves (the off switch is host-wide): speech,
 //     working sounds, the wait chime and queued check-ins end. /mute?click=1 then plays a click (heard, without words).
-//   POST /hum/on, /hum/off: a soft "still working" sound every 12 to 20 s. /hum/off also drops queued check-ins.
+//   POST /hum/on, /hum/off: a soft "still working" sound every 12 to 20 s while a session is at work (session=<id>
+//     tells sessions apart). /hum/off also drops that session's queued check-ins.
+//     /hum/on?transcript=<path>: the session's transcript file; its turn also ends once that says the turn is over.
+//     /hum/on?resume=1: the turn goes on after a wait (not a new turn): its transcript is read on from where it was.
+//     /hum/on?turn=<id>: the turn's id; then only a "turn over" line with that turn_id ends it.
 //   POST /activity (body: read | write | delete | run | web | think): which sound that is.
 //   POST /wait/start (body: what to say): speak it after a chime, then chime every 30 s until /wait/stop.
 //   POST /quit exits (a newer daemon for the same session asks this of the old one).
@@ -17,7 +21,7 @@
 // Every daemon on the machine shares one floor (floor.mjs): only one of them plays at a time.
 // Audio from outside voice-mode (afplay, say, ffplay...: outside.mjs) holds the voice. If it starts mid-sentence the
 // voice stops at once, and says that sentence again from the start when it ends. Sounds are dropped, not held.
-import { readFileSync, existsSync, unlinkSync, appendFileSync } from "node:fs";
+import { readFileSync, existsSync, unlinkSync, appendFileSync, statSync, openSync, readSync, closeSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { createServer, request } from "node:http";
 import { join, basename } from "node:path";
@@ -357,6 +361,64 @@ function say(text, { bare = false, kind = "say", session = "", label = LABEL } =
 // otherwise (thinking) -> beeps and boops.
 const ACTIVITY_SOUND = { read: "riffle", write: "type", delete: "shred", run: "whir", web: "radio", think: "working" };
 let hum = null, activity = "think", lastWork = 0;
+// The working sounds must end with the turn even when the host never says so: Codex fires no Stop hook when a
+// turn ends in an error (a usage limit, say), and a crashed or killed host sends nothing at all. So each session at
+// work is tracked on its own, and every 2 s:
+// - its transcript (Codex: /hum/on?transcript=<path>) gained a "turn over" event since its turn began: it is done;
+// - or nothing came from it (a tool call, a line to say, the turn starting) for VOICE_MODE_HUM_QUIET_MS: it goes
+//   quiet until it is heard from again (one long step, such as a build or a subagent, sends nothing until it ends).
+// The sounds play while some session is at work and not quiet.
+const HUM_QUIET = Number(process.env.VOICE_MODE_HUM_QUIET_MS) || 5 * 60 * 1000;
+const HUM_GONE = 12 * HUM_QUIET;                                 // no word for an hour: the session is gone
+const TURN_OVER = /"type":"(task_complete|turn_aborted)"/;
+const workers = new Map();                                       // session -> { heard, quiet, transcript, size }
+const ended = new Set();                                         // sessions whose turn the transcript ended (until their next turn)
+const gone = new Map();                                          // session -> its worker, silent for an hour (until heard from)
+let humCheck = null;
+const fileSize = path => { try { return statSync(path).size; } catch { return -1; } };
+const anyAtWork = () => [...workers.values()].some(w => !w.quiet);
+// Whether the lines written to the transcript since the last look end the turn. Reads whole lines only: a line
+// still being written is read in full next time.
+function transcriptSaysOver(w) {
+  if (!w.transcript) return false;
+  const now = fileSize(w.transcript);
+  if (now >= 0 && now < w.size) w.size = now;                    // rewritten: what is there now is not news
+  if (now <= w.size) return false;
+  // With the turn's id known, only its own end counts: the turn before may write its end late, after this one began.
+  const ends = line => TURN_OVER.test(line) && (!w.turn || line.includes(`"turn_id":"${w.turn}"`) || !/"turn_id":"/.test(line));
+  try {
+    const fd = openSync(w.transcript, "r");
+    try {
+      // Everything new, a chunk at a time; a line longer than a chunk is read whole when the next chunk is added.
+      let carry = Buffer.alloc(0);
+      for (let at = w.size; at < now;) {
+        const buf = Buffer.alloc(Math.min(1 << 20, now - at));
+        const n = readSync(fd, buf, 0, buf.length, at);
+        if (n <= 0) break;
+        at += n;
+        const all = Buffer.concat([carry, buf.subarray(0, n)]), end = all.lastIndexOf(10);
+        if (end < 0) { carry = all; continue; }
+        w.size = at - (all.length - end - 1);
+        if (all.toString("utf8", 0, end).split("\n").some(ends)) return true;
+        carry = all.subarray(end + 1);
+      }
+      return false;
+    } finally { closeSync(fd); }
+  } catch { return false; }
+}
+function checkWorkers() {
+  const now = Date.now();
+  if (!workers.size) { clearInterval(humCheck); humCheck = null; return; }
+  for (const [session, w] of workers) {
+    if (transcriptSaysOver(w)) { log("turn over in the transcript", session); ended.add(session); if (ended.size > 100) ended.delete(ended.values().next().value); endWork(session); waitStop(session); }
+    else if (now - w.heard > HUM_GONE) {                         // crashed or killed, or one very long step
+      log("gone without a word", session); workers.delete(session); gone.set(session, w);
+      if (gone.size > 100) gone.delete(gone.keys().next().value);
+    }
+    else if (!w.quiet && now - w.heard > HUM_QUIET) { w.quiet = true; log("no word from the agent", session); }
+  }
+  if (!anyAtWork()) stopSounds();
+}
 let probing = false;
 async function workSound() {
   // Never over another voice or a clip. A sound is not worth waiting for: if anything else plays, it is skipped.
@@ -367,22 +429,50 @@ async function workSound() {
   lastWork = Date.now();
   say(`[${ACTIVITY_SOUND[activity] || "working"}]`, { bare: true, kind: "work" });
 }
-function humOn() {
-  if (hum || waiting) return;
+function startSounds() {
+  if (hum || waits.size || !anyAtWork()) return;
   log("working sounds on");
   const next = () => { hum = setTimeout(() => { if (!hum) return; workSound(); next(); }, 12000 + Math.random() * 8000); };
   next();
 }
-function humOff() {
+function stopSounds() {
   activity = "think";
   if (!hum) return;
   log("working sounds off");
   clearTimeout(hum); hum = null;
 }
-// The turn ended: no more working sounds, and its queued check-ins are stale now.
-function endWork() {
-  humOff();
-  queue = queue.filter(p => p.msg.kind !== "progress" || (p.msg.started && p.msg === current));
+// A session's turn began (fresh: a new turn) or goes on after a wait. A new turn reads its transcript from here on:
+// an earlier turn's end, in the same file, does not count. After a wait it reads on from where it was, so an end
+// written meanwhile is not skipped.
+function humOn(session, transcript = "", fresh = true, turn = "") {
+  // A wait ending after the transcript ended the turn starts nothing. With no worker at all (this daemon started
+  // during the wait), the turn goes on as if new.
+  if (!fresh && ended.has(session)) return;
+  if (!fresh && !workers.has(session) && !gone.has(session)) fresh = true;
+  const w = workers.get(session) ?? gone.get(session) ?? {};
+  if (transcript && (fresh || transcript !== w.transcript)) Object.assign(w, { transcript, size: Math.max(0, fileSize(transcript)) });
+  Object.assign(w, { heard: Date.now(), quiet: false });
+  if (fresh) w.turn = turn;
+  workers.set(session, w);
+  ended.delete(session); gone.delete(session);
+  humCheck ??= setInterval(checkWorkers, 2000);                  // also while a wait pauses the sounds
+  startSounds();
+}
+// Word from a session: it is still at work. One that had gone quiet is back.
+function heard(session) {
+  if (gone.has(session)) { workers.set(session, gone.get(session)); gone.delete(session); humCheck ??= setInterval(checkWorkers, 2000); }
+  const w = workers.get(session);
+  if (!w) return;
+  w.heard = Date.now();
+  if (w.quiet) { w.quiet = false; log("word from the agent again", session); startSounds(); }
+}
+// No session at work any more (voice off, the daemon leaving).
+function humOff() { workers.clear(); gone.clear(); stopSounds(); }
+// A session's turn ended: its working sounds and its queued check-ins are done. Others at work go on.
+function endWork(session) {
+  workers.delete(session); gone.delete(session);
+  if (anyAtWork()) startSounds(); else stopSounds();
+  queue = queue.filter(p => p.msg.kind !== "progress" || p.msg.session !== session || (p.msg.started && p.msg === current));
 }
 function setActivity(kind) {
   if (!(kind in ACTIVITY_SOUND) || kind === activity) return;
@@ -392,29 +482,39 @@ function setActivity(kind) {
 }
 
 // ---- waiting on the user: speak once, then a chime every 30 s (for up to 15 minutes) ----
-let waiting = null, waitingFor = "";
+// Each session waiting on the user has its own chime: one session's answer leaves another's reminder going.
+const waits = new Map();                                         // session -> its chime interval
 // Someone needs the user: this goes ahead of other sessions' narration.
 function waitStart(text, tags = {}) {
-  waitStop();
-  humOff();
+  const session = tags.session || "";
+  waitStop(session, false);
+  stopSounds();                                                  // the host turns them back on after the wait
   say(`[chime] ${text}`, { ...tags, bare: true, kind: "wait" });
   let n = 0;
-  waitingFor = tags.session || "";
   // After 15 minutes the chimes stop; the line itself, if still held behind a clip, is still said.
-  waiting = setInterval(() => {
-    if (++n > 30) { clearInterval(waiting); waiting = null; return; }
+  const chime = setInterval(() => {
+    if (++n > 30) {                                              // still unanswered: that session is not at work
+      clearInterval(chime);
+      if (waits.get(session) === chime) { waits.delete(session); const w = workers.get(session); if (w) w.quiet = true; startSounds(); }
+      return;
+    }
     if (!queue.length) say("[chime]", { ...tags, bare: true, kind: "chime" });
   }, 30000);
+  waits.set(session, chime);
   log("wait start");
 }
-function waitStop(session = "") {
+// session "": every session's wait (Claude Code tags none; voice off).
+function waitStop(session = "", resume = true) {
   // The person answered: a "needs you" line not yet out (held behind outside audio) is not said any more, and one
   // playing now is not said again after a cut.
   const answered = m => m.kind in PRIORITY && (!session || m.session === session);
   queue = queue.filter(p => !answered(p.msg));
   for (const s of sounding) if (answered(s.part.msg)) s.part.msg.answered = true;   // still heard out, never again
-  if (!waiting || (session && waitingFor && session !== waitingFor)) return;   // another session's chime goes on
-  clearInterval(waiting); waiting = null; log("wait stop");
+  const ending = session ? [session].filter(s => waits.has(s)) : [...waits.keys()];
+  if (!ending.length) return;
+  for (const s of ending) { clearInterval(waits.get(s)); waits.delete(s); }
+  log("wait stop");
+  if (resume) startSounds();                                     // anyone still at work is heard again
 }
 
 createServer((req, res) => {
@@ -424,15 +524,18 @@ createServer((req, res) => {
     let out = { ok: true };
     const url = new URL(req.url || "/", "http://voice-mode"), path = url.pathname, q = url.searchParams;
     const tags = { session: q.get("session") || "", label: q.get("label") || LABEL };
+    // That session is still at work. A narrator check-in is not a sign of it: it may arrive after the work stopped.
+    if (path === "/activity" || (path === "/say" && q.get("kind") !== "progress")) heard(tags.session);
     try {
-      if (path === "/say") out.sentences = say(body, { ...tags, bare: q.get("bare") === "1", kind: q.get("kind") === "progress" ? "progress" : "say" });
+      if (path === "/say" && q.get("kind") === "progress" && ended.has(tags.session)) out.sentences = 0;   // its turn is over
+      else if (path === "/say") out.sentences = say(body, { ...tags, bare: q.get("bare") === "1", kind: q.get("kind") === "progress" ? "progress" : "say" });
       else if (path === "/stop") { log("stop", tags.session); stop(tags.session); waitStop(tags.session); }
       else if (path === "/mute") {
-        log("mute"); stop(); waitStop(); humOff();
+        log("mute"); stop(); waitStop("", false); humOff();
         if (q.get("click") === "1") say("[toggleoff]", { bare: true });            // heard, without words
       }
-      else if (path === "/hum/on") humOn();
-      else if (path === "/hum/off") endWork();
+      else if (path === "/hum/on") humOn(tags.session, q.get("transcript") || "", q.get("resume") !== "1", q.get("turn") || "");
+      else if (path === "/hum/off") endWork(tags.session);
       else if (path === "/activity") setActivity(body.trim());
       else if (path === "/wait/start") waitStart(body, tags);
       else if (path === "/wait/stop") waitStop(tags.session);
@@ -448,7 +551,7 @@ createServer((req, res) => {
 let leaving = false;
 function bye() {
   if (leaving) return; leaving = true;
-  waitStop(); humOff();
+  waitStop("", false); humOff();
   // Let speech already queued finish (a summary in flight across a reload), at most 20 s, then exit.
   const t0 = Date.now();
   const done = () => { kill(); try { if (existsSync(SOCK) && !replaced) unlinkSync(SOCK); } catch {} process.exit(0); };

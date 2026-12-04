@@ -2,7 +2,7 @@
 // Codex runs each hook as its own short process, so everything that must last across hooks lives in files.
 // The narrator prompts and the helpers that describe tool calls are shared with the other hosts, in shared/narration.mjs.
 import { spawn, execFile } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync, existsSync, appendFileSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, existsSync, appendFileSync, rmSync, renameSync, unlinkSync, readdirSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,9 +38,64 @@ export const ensureDaemon = () => daemon.ensureDaemon(SOCK);
 // ---- per-session files: the turn's state, and what was already said aloud (that lasts across turns) ----
 const sessionFile = (kind, sid) => join(HOME, `codex-${kind}-${String(sid || "x").replace(/[^\w-]/g, "").slice(0, 40)}.json`);
 const readJson = (file, fallback) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return fallback; } };
-export const loadTurn = sid => readJson(sessionFile("turn", sid), undefined);
+// Hooks run at the same time (parallel tool calls, the narrator), and each saves the whole turn. So:
+// - each writes a file of its own and renames it into place: the turn file is always one whole write (written in
+//   place, two writes at once left it unreadable, and the working sounds never stopped);
+// - "done" and "waiting" live in files of their own: a hook saving a turn it read a moment earlier cannot undo them.
+const doneFile = sid => sessionFile("done", sid), waitingFile = sid => sessionFile("waiting", sid);
+export function loadTurn(sid) {
+  const turn = readJson(sessionFile("turn", sid), undefined);
+  if (turn) { try { if (readFileSync(doneFile(sid), "utf8") === String(turn.id)) turn.done = true; } catch {} }
+  return turn;
+}
 export function saveTurn(sid, turn) {
-  try { writeFileSync(sessionFile("turn", sid), JSON.stringify(turn)); } catch {}
+  const file = sessionFile("turn", sid), tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+  try { writeFileSync(tmp, JSON.stringify(turn)); renameSync(tmp, file); }
+  catch { try { rmSync(tmp, { force: true }); } catch {} }
+}
+// Read, change and save the turn with no other hook in between: a lock directory next to the turn file. fn changes
+// the turn in place, or returns a new
+// one; updateTurn returns what fn returned (undefined when there is no turn and fn made none).
+const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+export function updateTurn(sid, fn) {
+  const lock = sessionFile("turn", sid) + ".lock";
+  let held = false;
+  // 3 s at most, then go on without it rather than hang. A lock over 5 s old is from a killed hook: go on at once.
+  // Nobody takes such a lock over here (two hooks doing that at once could both hold it); the next prompt clears it.
+  for (let i = 0; i <= 300; i++) {
+    try { mkdirSync(lock); held = true; break; } catch {}
+    try { if (Date.now() - statSync(lock).mtimeMs > 5000) break; } catch {}
+    pause(10);
+  }
+  try {
+    const turn = loadTurn(sid), out = fn(turn);
+    const next = out && typeof out === "object" && out.turn ? out.turn : turn;
+    if (next) saveTurn(sid, next);
+    return out;
+  } finally { if (held) try { rmSync(lock, { recursive: true, force: true }); } catch {} }
+}
+export function markDone(sid, id) { try { writeFileSync(doneFile(sid), String(id)); } catch {} }
+// A new prompt: whatever turn was marked done before, this one is not (even if Codex gives it the same id).
+export function clearDone(sid) { try { rmSync(doneFile(sid), { force: true }); } catch {} }
+export function setWaiting(sid, on) {
+  try { if (on) writeFileSync(waitingFile(sid), ""); else rmSync(waitingFile(sid), { force: true }); } catch {}
+}
+// True once per wait: only the hook that removes the file ends the wait.
+export function takeWaiting(sid) { try { unlinkSync(waitingFile(sid)); return true; } catch { return false; } }
+// Leftovers: a hook killed holding the lock leaves it (removed after 5 s), one killed between writing and renaming
+// leaves its file (after a minute); a session's waiting and done marks go after a day (Stop also saves done in the
+// turn file). Runs at a prompt, before any tool hook.
+export function sweepTemp() {
+  try {
+    for (const f of readdirSync(HOME)) {
+      const age = /^codex-turn-.*\.json\.lock$/.test(f) ? 5000
+        : /^codex-turn-.*\.json\.\d+\.\w+$/.test(f) ? 60000
+        : /^codex-(waiting|done)-.*\.json$/.test(f) ? 86400000 : 0;
+      if (!age) continue;
+      const path = join(HOME, f);
+      try { if (Date.now() - statSync(path).mtimeMs > age) rmSync(path, { recursive: true, force: true }); } catch {}
+    }
+  } catch {}
 }
 const loadSaid = sid => readJson(sessionFile("said", sid), []);
 function rememberSaid(sid, text) {
@@ -89,9 +144,11 @@ export async function narrate(kind, sid, turnId, args) {
     r = { text: FALLBACK[kind](...args) };
   }
   // The prompt hook, another process, can save a newer turn at any moment: read, check and write with nothing between.
-  const current = loadTurn(sid);
-  const stale = current?.id !== turnId || (kind === "progress" && current?.done) || isOff();
-  if (!stale && r.text && current) saveTurn(sid, { ...current, lastSpoke: Date.now() });
+  const stale = updateTurn(sid, current => {
+    const old = current?.id !== turnId || (kind === "progress" && current?.done) || isOff();
+    if (!old && r.text && current) current.lastSpoke = Date.now();
+    return old;
+  });
   logLine(`${kind} model=${NARRATOR_MODEL} ${Date.now() - t0}ms${stale ? " DROPPED(stale)" : ""} :: ${r.text.replace(/\s+/g, " ")}`);
   if (stale || !r.text) return;
   rememberSaid(sid, r.text);
