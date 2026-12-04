@@ -294,3 +294,12 @@ test('a wait that ends after this daemon started brings the sounds back', async 
   await until(() => count(/working sounds on/) > ons, 3000);
   await post(sock, '/hum/off?session=p');
 });
+
+test('a resume that arrives after the turn ended starts nothing', async () => {
+  await on('q');
+  await post(sock, '/hum/off?session=q');
+  const ons = count(/working sounds on/);
+  await post(sock, '/hum/on?session=q&resume=1');
+  await sleep(300);
+  assert.equal(count(/working sounds on/), ons);
+});

@@ -372,7 +372,7 @@ const HUM_QUIET = Number(process.env.VOICE_MODE_HUM_QUIET_MS) || 5 * 60 * 1000;
 const HUM_GONE = 12 * HUM_QUIET;                                 // no word for an hour: the session is gone
 const TURN_OVER = /"type":"(task_complete|turn_aborted)"/;
 const workers = new Map();                                       // session -> { heard, quiet, transcript, size }
-const ended = new Set();                                         // sessions whose turn the transcript ended (until their next turn)
+const ended = new Set();                                         // sessions whose turn is over (until their next turn)
 const gone = new Map();                                          // session -> its worker, silent for an hour (until heard from)
 let humCheck = null;
 const fileSize = path => { try { return statSync(path).size; } catch { return -1; } };
@@ -410,7 +410,7 @@ function checkWorkers() {
   const now = Date.now();
   if (!workers.size) { clearInterval(humCheck); humCheck = null; return; }
   for (const [session, w] of workers) {
-    if (transcriptSaysOver(w)) { log("turn over in the transcript", session); ended.add(session); if (ended.size > 100) ended.delete(ended.values().next().value); endWork(session); waitStop(session); }
+    if (transcriptSaysOver(w)) { log("turn over in the transcript", session); endWork(session); waitStop(session); }
     else if (now - w.heard > HUM_GONE) {                         // crashed or killed, or one very long step
       log("gone without a word", session); workers.delete(session); gone.set(session, w);
       if (gone.size > 100) gone.delete(gone.keys().next().value);
@@ -448,11 +448,12 @@ function humOn(session, transcript = "", fresh = true, turn = "") {
   // A wait ending after the transcript ended the turn starts nothing. With no worker at all (this daemon started
   // during the wait), the turn goes on as if new.
   if (!fresh && ended.has(session)) return;
-  if (!fresh && !workers.has(session) && !gone.has(session)) fresh = true;
+  const restarted = !fresh && !workers.has(session) && !gone.has(session);
+  if (restarted) fresh = true;
   const w = workers.get(session) ?? gone.get(session) ?? {};
   if (transcript && (fresh || transcript !== w.transcript)) Object.assign(w, { transcript, size: Math.max(0, fileSize(transcript)) });
   Object.assign(w, { heard: Date.now(), quiet: false });
-  if (fresh) w.turn = turn;
+  if (turn || (fresh && !restarted)) w.turn = turn;              // a resume keeps the turn's id unless it gives one
   workers.set(session, w);
   ended.delete(session); gone.delete(session);
   humCheck ??= setInterval(checkWorkers, 2000);                  // also while a wait pauses the sounds
@@ -471,6 +472,8 @@ function humOff() { workers.clear(); gone.clear(); stopSounds(); }
 // A session's turn ended: its working sounds and its queued check-ins are done. Others at work go on.
 function endWork(session) {
   workers.delete(session); gone.delete(session);
+  ended.add(session);                                            // a late resume for it starts nothing
+  if (ended.size > 100) ended.delete(ended.values().next().value);
   if (anyAtWork()) startSounds(); else stopSounds();
   queue = queue.filter(p => p.msg.kind !== "progress" || p.msg.session !== session || (p.msg.started && p.msg === current));
 }

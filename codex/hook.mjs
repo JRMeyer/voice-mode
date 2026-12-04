@@ -85,7 +85,9 @@ async function main() {
   }
 
   if (event === "PostToolUse") {
-    if (takeWaiting(sid)) { await quiet(post("/wait/stop")); await quiet(post(`${humOn}${humOn.includes("?") ? "&" : "?"}resume=1`)); }
+    // The turn goes on after the wait; its id lets a daemon that restarted meanwhile tell its end from others'.
+    const resume = `${humOn}${humOn.includes("?") ? "&" : "?"}resume=1${e.turn_id ? `&turn=${encodeURIComponent(e.turn_id)}` : ""}`;
+    if (takeWaiting(sid)) { await quiet(post("/wait/stop")); await quiet(post(resume)); }
     await quiet(post("/activity", "think"));
     const step = describeCall(tool, e.tool_input) + (failedResult(e.tool_response) ? " (failed)" : "");
     // The step is recorded on the turn as it is now: another hook may have changed it since this one loaded it.
